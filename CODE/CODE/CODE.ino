@@ -2,6 +2,8 @@
 #include <Adafruit_INA219.h>
 #include <LiquidCrystal_I2C.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 float cachedCurrent = 0.0;
 unsigned long lastCurrentRead = 0;
@@ -9,53 +11,58 @@ unsigned long lastCurrentRead = 0;
 float cachedVoltage = 0.0;
 unsigned long lastVoltageRead = 0;
 
-String lastLine0 = "";
-String lastLine1 = "";
+char lastLine0[17] = "";
+char lastLine1[17] = "";
 
+// Krótki komunikat na LCD (np. blokada enable / overtemp)
+char alertLine0[17] = "";
+char alertLine1[17] = "";
+unsigned long alertUntil = 0;
+const unsigned long ALERT_DURATION_MS = 1500;
 
 // Ekran powitalny
-const unsigned long WELCOME_CHAR_DELAY   = 160;  
-const unsigned long WELCOME_BY_DELAY     = 800;   
-const unsigned long WELCOME_AUTHOR_DELAY = 1200; 
+const unsigned long WELCOME_CHAR_DELAY   = 160;
+const unsigned long WELCOME_BY_DELAY     = 800;
+const unsigned long WELCOME_AUTHOR_DELAY = 1200;
 
 // Sekwencje D6/D8
-const unsigned long SEQUENCE_D6_ENABLE_TIME  = 400;  
-const unsigned long SEQUENCE_D8_ENABLE_TIME  = 525;  
-const unsigned long SEQUENCE_D6_DISABLE_TIME = 600;  
+const unsigned long SEQUENCE_D6_ENABLE_TIME  = 400;
+const unsigned long SEQUENCE_D8_ENABLE_TIME  = 525;
+const unsigned long SEQUENCE_D6_DISABLE_TIME = 600;
 
 // Timery systemowe
-const unsigned long ENCODER_DELAY           = 50;   
-const unsigned long DEBOUNCE_DELAY          = 25;   
-const unsigned long DISPLAY_UPDATE_INTERVAL = 100; 
-const unsigned long VOLTAGE_UPDATE_INTERVAL = 400; 
-const unsigned long CONTROL_UPDATE_INTERVAL = 5;  
-const unsigned long MAIN_LOOP_DELAY         = 1;    
-const unsigned long ERROR_LOOP_DELAY        = 30;   
+const unsigned long ENCODER_DELAY           = 50;
+const unsigned long ENCODER_FAST_WINDOW_MS  = 140;  // okno akceleracji enkodera
+const unsigned long DEBOUNCE_DELAY          = 25;
+const unsigned long DISPLAY_UPDATE_INTERVAL = 100;
+const unsigned long VOLTAGE_UPDATE_INTERVAL = 400;
+const unsigned long CONTROL_UPDATE_INTERVAL = 5;
+const unsigned long MAIN_LOOP_DELAY         = 1;
+const unsigned long ERROR_LOOP_DELAY        = 30;
 
 Adafruit_INA219 ina219;
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
-int encoderPinCLK      = 2;   
-int encoderPinDT       = 3;   
-int encoderSW          = 4;   
-int enablePin          = A2; 
-int sequencePin1       = 6;   
-int sequencePin2       = 8;  
-int relayPin           = 7;   
-int voltagePin         = A1;  
-int voltageSwitchPin   = A3;  
-const int calibrationPin = A0; 
-const int pwmPin       = 9;   
+int encoderPinCLK      = 2;
+int encoderPinDT       = 3;
+int encoderSW          = 4;
+int enablePin          = A2;
+int sequencePin1       = 6;
+int sequencePin2       = 8;
+int relayPin           = 7;
+int voltagePin         = A1;
+int voltageSwitchPin   = A3;
+const int calibrationPin = A0;
+const int pwmPin       = 9;
 
-float desiredCurrent = 0.0;   
-int   pwmValue       = 0;     
-float pwmAccumulator = 0.0;   
+float desiredCurrent = 0.0;
+int   pwmValue       = 0;
+float pwmAccumulator = 0.0;
 
-volatile bool encoderChanged   = false;
-volatile int  encoderDirection = 0;
+// Zliczanie impulsów enkodera w ISR (nie gubimy szybkich obrotów)
+volatile int8_t encoderStepAccum = 0;
 volatile uint8_t lastCLK;
-
 
 unsigned long lastEncoderChange = 0;
 
@@ -72,30 +79,31 @@ bool lastVoltageSwitchState      = HIGH;
 bool currentVoltageSwitchState   = HIGH;
 unsigned long lastVoltageSwitchDebounce = 0;
 bool voltageDividerEnabled       = false;
-bool safetyLockActive            = false;  
-bool overTempLockout             = false; 
-const float SAFETY_VOLTAGE_THRESHOLD = 10.0; 
+bool safetyLockActive            = false;
+bool overTempLockout             = false;
+const float SAFETY_VOLTAGE_THRESHOLD = 10.0;
 
 unsigned long enableStartTime  = 0;
-unsigned long pin1EnableTime   = 0;   
-unsigned long disableStartTime = 0;  
+unsigned long pin1EnableTime   = 0;
+unsigned long disableStartTime = 0;
 bool enableSequenceActive      = false;
 bool disableSequenceActive     = false;
-bool pin1EnableDone            = false; 
-bool pin2EnableDone            = false; 
-bool pin1DisableDone           = false; 
+bool pin1EnableDone            = false;
+bool pin2EnableDone            = false;
+bool pin1DisableDone           = false;
 
-const float MAX_VOLTAGE = 4.5; 
+const float MAX_VOLTAGE = 4.5;
 
-const float CURRENT_STEP = 10.0; 
-const float MAX_CURRENT  = 400.0;
+const float CURRENT_STEP      = 10.0;
+const float CURRENT_STEP_FAST = 50.0;  // przy szybkim obrocie enkodera
+const float MAX_CURRENT       = 400.0;
 
 const float FILTER_R   = 1000.0;
 const float FILTER_C   = 2.2e-6;
 const float FILTER_TAU = FILTER_R * FILTER_C;
 
 const float AREF_VOLTAGE   = 5.0;
-const int   PWM_RESOLUTION = 255; 
+const int   PWM_RESOLUTION = 255;
 const float VOLTAGE_PER_PWM = AREF_VOLTAGE / PWM_RESOLUTION;
 
 const int CURRENT_SAMPLES = 5;
@@ -112,8 +120,8 @@ unsigned long lastVoltageUpdate = 0;
 float displayVoltage = 0.0;
 float displayPower   = 0.0;
 
-const float DEAD_ZONE    = 1.0;  
-const float MAX_PWM_STEP = 0.5;  
+const float DEAD_ZONE    = 1.0;
+const float MAX_PWM_STEP = 0.5;
 const float CONTROL_GAIN = 0.06;
 unsigned long lastControlUpdate = 0;
 
@@ -133,6 +141,27 @@ struct CalibrationPoint {
     {3.0,  300.0},
     {4.0,  400.0},
 };
+
+void invalidateDisplayCache() {
+    lastLine0[0] = '\0';
+    lastLine1[0] = '\0';
+}
+
+void showAlert(const char* line0, const char* line1) {
+    snprintf(alertLine0, sizeof(alertLine0), "%-16s", line0);
+    snprintf(alertLine1, sizeof(alertLine1), "%-16s", line1);
+    alertLine0[16] = '\0';
+    alertLine1[16] = '\0';
+    alertUntil = millis() + ALERT_DURATION_MS;
+    invalidateDisplayCache();
+}
+
+char statusChar() {
+    if (pwmEnabled) return 'E';
+    if (overTempLockout) return 'T';
+    if (safetyLockActive) return 'S';
+    return 'D';
+}
 
 float getFilteredCurrent() {
     float newCurrent = ina219.getCurrent_mA();
@@ -156,10 +185,10 @@ float getFilteredCurrent() {
         return filtered;
     }
 
-    const float alpha = 0.25; 
+    const float alpha = 0.25;
     float candidate = filtered * (1.0 - alpha) + avg * alpha;
 
-    const float MAX_DELTA = 5.0; 
+    const float MAX_DELTA = 5.0;
     float delta = candidate - filtered;
     if (delta > MAX_DELTA)      delta = MAX_DELTA;
     else if (delta < -MAX_DELTA) delta = -MAX_DELTA;
@@ -214,14 +243,14 @@ void encoderISR() {
 
     if (currentCLK != lastCLK) {
         if (digitalRead(encoderPinDT) != currentCLK) {
-            encoderDirection = 1;
+            encoderStepAccum++;
         } else {
-            encoderDirection = -1;
+            encoderStepAccum--;
         }
-        encoderChanged = true;
     }
     lastCLK = currentCLK;
 }
+
 void updateCurrentMeasurement() {
     if (millis() - lastCurrentRead >= CONTROL_UPDATE_INTERVAL) {
         cachedCurrent = getFilteredCurrent();
@@ -249,12 +278,18 @@ void handleEnableButton() {
 
             if (currentEnableButtonState == LOW) {
                 if (!pwmEnabled && safetyLockActive) {
+                    showAlert("HV SAFETY LOCK", "U>10V: rozladuj");
+                    lastEnableButtonState = reading;
                     return;
                 }
                 if (!pwmEnabled && overTempLockout) {
+                    showAlert("TEMP LOCKOUT", "czekaj <40C");
+                    lastEnableButtonState = reading;
                     return;
                 }
                 if (!pwmEnabled && desiredCurrent == 0) {
+                    showAlert("USTAW PRAD", "encoder: Set mA");
+                    lastEnableButtonState = reading;
                     return;
                 }
 
@@ -282,6 +317,8 @@ void handleEnableButton() {
 
                     enableSequenceActive = false;
                 }
+
+                invalidateDisplayCache();
             }
         }
     }
@@ -302,6 +339,7 @@ void handleEncoderButton() {
 
             if (currentEncoderButtonState == LOW && !pwmEnabled) {
                 desiredCurrent = 0.0;
+                invalidateDisplayCache();
             }
         }
     }
@@ -310,19 +348,31 @@ void handleEncoderButton() {
 }
 
 void handleEncoder() {
+    int8_t steps;
+    noInterrupts();
+    steps = encoderStepAccum;
+    encoderStepAccum = 0;
+    interrupts();
+
     if (pwmEnabled) {
-        encoderChanged = false;
         return;
     }
 
-    if (encoderChanged) {
-        if ((millis() - lastEncoderChange) >= ENCODER_DELAY) {
-            desiredCurrent += encoderDirection * CURRENT_STEP;
-            desiredCurrent  = constrain(desiredCurrent, 0.0, MAX_CURRENT);
-            lastEncoderChange = millis();
-        }
-        encoderChanged = false;
+    if (steps == 0) {
+        return;
     }
+
+    unsigned long now = millis();
+    bool fastSpin = (now - lastEncoderChange) < ENCODER_FAST_WINDOW_MS;
+    // Wiele impulsów w jednym odczycie albo szybkie kolejne obroty → większy krok
+    float stepSize = (fastSpin || abs(steps) >= 3) ? CURRENT_STEP_FAST : CURRENT_STEP;
+
+    desiredCurrent += (float)steps * stepSize;
+    desiredCurrent  = constrain(desiredCurrent, 0.0, MAX_CURRENT);
+    // Trzymaj ustawienie na siatce 10 mA
+    desiredCurrent  = round(desiredCurrent / CURRENT_STEP) * CURRENT_STEP;
+    lastEncoderChange = now;
+    invalidateDisplayCache();
 }
 
 int calculatePWM(float voltage) {
@@ -353,6 +403,7 @@ void handleVoltageDividerSwitch() {
     float currentVoltage = cachedVoltage;
 
     bool dividerShouldBeOn = true;
+    bool prevSafety = safetyLockActive;
 
     if (pwmEnabled) {
         dividerShouldBeOn = (currentVoltageSwitchState == LOW);
@@ -365,6 +416,10 @@ void handleVoltageDividerSwitch() {
         } else {
             safetyLockActive = false;
         }
+    }
+
+    if (prevSafety != safetyLockActive) {
+        invalidateDisplayCache();
     }
 
     digitalWrite(relayPin, dividerShouldBeOn ? HIGH : LOW);
@@ -433,9 +488,9 @@ const int ntcPin = A6;
 const float NTC_SERIES_RESISTOR      = 100000.0;
 const float NTC_NOMINAL_RESISTANCE   = 100000.0;
 const float NTC_NOMINAL_TEMPERATURE  = 25.0;
-const float NTC_BETA_COEFFICIENT     = 3950.0; 
-const float NTC_SHUTDOWN_TEMPERATURE = 50.0;  
-const float NTC_RESET_TEMPERATURE    = 40.0; 
+const float NTC_BETA_COEFFICIENT     = 3950.0;
+const float NTC_SHUTDOWN_TEMPERATURE = 50.0;
+const float NTC_RESET_TEMPERATURE    = 40.0;
 
 float readNtcTemperatureC() {
     int adc = analogRead(ntcPin);
@@ -446,18 +501,18 @@ float readNtcTemperatureC() {
     float resistance = NTC_SERIES_RESISTOR * ((float)adc / (1023.0 - (float)adc));
 
     // Steinhart–Hart (wersja uproszczona z B-eta)
-    float steinhart = resistance / NTC_NOMINAL_RESISTANCE; 
-    steinhart = log(steinhart); 
-    steinhart /= NTC_BETA_COEFFICIENT; 
-    steinhart += 1.0 / (NTC_NOMINAL_TEMPERATURE + 273.15); 
+    float steinhart = resistance / NTC_NOMINAL_RESISTANCE;
+    steinhart = log(steinhart);
+    steinhart /= NTC_BETA_COEFFICIENT;
+    steinhart += 1.0 / (NTC_NOMINAL_TEMPERATURE + 273.15);
     steinhart = 1.0 / steinhart;
-    steinhart -= 273.15;  
+    steinhart -= 273.15;
 
     return steinhart;
 }
 
 void thermalShutdownDisableLoad() {
-    if (!pwmEnabled) return; 
+    if (!pwmEnabled) return;
 
     pwmEnabled      = false;
     pwmValue        = 0;
@@ -473,11 +528,14 @@ void thermalShutdownDisableLoad() {
     pin1DisableDone       = false;
 
     enableSequenceActive = false;
+
+    showAlert("OVERTEMP!", "obciazenie OFF");
 }
 
 void handleTemperatureProtection() {
     static unsigned long lastTempRead = 0;
     const unsigned long TEMP_READ_INTERVAL = 500;
+    bool prevLock = overTempLockout;
 
     unsigned long now = millis();
     if (now - lastTempRead < TEMP_READ_INTERVAL) {
@@ -496,6 +554,10 @@ void handleTemperatureProtection() {
     else if (overTempLockout && tempC <= NTC_RESET_TEMPERATURE) {
         overTempLockout = false;
     }
+
+    if (prevLock != overTempLockout) {
+        invalidateDisplayCache();
+    }
 }
 
 void updateDisplay();
@@ -508,12 +570,12 @@ void setup() {
     lcd.backlight();
     lcd.clear();
 
-    String welcomeText = "DUMMYLOAD V2";
+    const char* welcomeText = "DUMMYLOAD V2";
     int startPos = 2;
 
     lcd.setCursor(startPos, 0);
-    for (int i = 0; i < welcomeText.length(); i++) {
-        lcd.print(welcomeText.charAt(i));
+    for (int i = 0; welcomeText[i] != '\0'; i++) {
+        lcd.print(welcomeText[i]);
         delay(WELCOME_CHAR_DELAY);
     }
 
@@ -576,21 +638,22 @@ void setup() {
     TCCR1A = 0;
     TCCR1B = 0;
 
-    TCCR1A |= (1 << WGM10);         
-    TCCR1B |= (1 << WGM12);  
+    TCCR1A |= (1 << WGM10);
+    TCCR1B |= (1 << WGM12);
 
-    TCCR1A |= (1 << COM1A1); 
-    TCCR1B |= (1 << CS11);   
+    TCCR1A |= (1 << COM1A1);
+    TCCR1B |= (1 << CS11);
 
     noInterrupts();
     OCR1A = 0;
-    interrupts(); 
+    interrupts();
 
     pwmValue           = 0;
     pwmAccumulator     = 0.0;
     voltageDividerEnabled = false;
     safetyLockActive      = false;
     overTempLockout       = false;
+    encoderStepAccum      = 0;
 }
 
 void loop() {
@@ -613,66 +676,83 @@ void loop() {
     delay(MAIN_LOOP_DELAY);
 }
 
+void formatPowerField(char* out, size_t outSize, float powerMw) {
+    // powerMw = V * mA → miliwaty; wynik max 5 znaków (mieści się w linii 16)
+    if (powerMw < 1000.0f) {
+        snprintf(out, outSize, "%3dmW", (int)powerMw);          // "850mW"
+    } else {
+        float watts = powerMw / 1000.0f;
+        if (watts < 100.0f) {
+            int tenths = (int)round(watts * 10.0f);
+            snprintf(out, outSize, "%2d.%dW", tenths / 10, tenths % 10);  // "24.5W"
+        } else {
+            snprintf(out, outSize, "%3dW", (int)round(watts));   // "120W"
+        }
+    }
+}
+
 void updateDisplay() {
     float currentCurrent = cachedCurrent;
+    char newLine0[17];
+    char newLine1[17];
 
-    if ((millis() - lastVoltageUpdate) >= VOLTAGE_UPDATE_INTERVAL) {
-        displayVoltage = getFilteredVoltageA1();
+    if (alertUntil != 0 && (long)(millis() - alertUntil) < 0) {
+        memcpy(newLine0, alertLine0, 17);
+        memcpy(newLine1, alertLine1, 17);
+    } else {
+        if (alertUntil != 0) {
+            alertUntil = 0;
+            invalidateDisplayCache();
+        }
 
+        if ((millis() - lastVoltageUpdate) >= VOLTAGE_UPDATE_INTERVAL) {
+            displayVoltage = getFilteredVoltageA1();
+
+            if (voltageDividerEnabled && pwmEnabled) {
+                // V * mA = mW
+                displayPower = (displayVoltage * currentCurrent);
+            } else {
+                displayPower = 0.0;
+            }
+
+            lastVoltageUpdate = millis();
+        }
+
+        // Stałe kolumny 16×2: Set:XXX mA / XXX V / status
+        // "Set:400mA 450V E" = 16 znaków przy max wartościach
+        snprintf(newLine0, sizeof(newLine0), "Set:%3dmA%4dV %c",
+                 (int)desiredCurrent,
+                 (int)displayVoltage,
+                 statusChar());
+
+        char powerField[8] = "";
         if (voltageDividerEnabled && pwmEnabled) {
-            displayPower = (displayVoltage * currentCurrent);
-        } else {
-            displayPower = 0.0;
+            formatPowerField(powerField, sizeof(powerField), displayPower);
         }
 
-        lastVoltageUpdate = millis();
+        // "I:400mA 24.5W  " / "I: 10mA  850mW"
+        snprintf(newLine1, sizeof(newLine1), "I:%3dmA %5s",
+                 (int)currentCurrent,
+                 powerField);
     }
 
-    String newLine0 = "Set:";
-    newLine0 += String((int)desiredCurrent);
-    newLine0 += "mA ";
+    // Dopełnij do 16 znaków spacjami (LCD bez śmieci z poprzedniej klatki)
+    size_t len0 = strlen(newLine0);
+    size_t len1 = strlen(newLine1);
+    while (len0 < 16) newLine0[len0++] = ' ';
+    while (len1 < 16) newLine1[len1++] = ' ';
+    newLine0[16] = '\0';
+    newLine1[16] = '\0';
 
-    int voltageStartPos = newLine0.length();
-    newLine0 += String((int)displayVoltage);
-    newLine0 += "V";
-
-    while (newLine0.length() < 15) newLine0 += " ";
-    newLine0 += pwmEnabled ? "E" : "D";
-
-    String newLine1 = "I:";
-    newLine1 += String((int)currentCurrent);
-    newLine1 += "mA";
-
-    int powerStartPos = voltageStartPos;
-    if (powerStartPos <= newLine1.length()) {
-        powerStartPos = newLine1.length() + 1;
-    }
-    while (newLine1.length() < powerStartPos) newLine1 += " ";
-
-    if (voltageDividerEnabled && pwmEnabled) {
-        if (displayPower < 1000.0) {
-            newLine1 += String((int)displayPower);
-            newLine1 += "mW";
-        } else {
-            newLine1 += String((int)(displayPower / 1000.0));
-            newLine1 += "W";
-        }
-    }
-
-    if (newLine0.length() > 16) newLine0 = newLine0.substring(0, 16);
-    if (newLine1.length() > 16) newLine1 = newLine1.substring(0, 16);
-    while (newLine0.length() < 16) newLine0 += " ";
-    while (newLine1.length() < 16) newLine1 += " ";
-
-    if (newLine0 != lastLine0) {
+    if (strcmp(newLine0, lastLine0) != 0) {
         lcd.setCursor(0, 0);
         lcd.print(newLine0);
-        lastLine0 = newLine0;
+        memcpy(lastLine0, newLine0, 17);
     }
 
-    if (newLine1 != lastLine1) {
+    if (strcmp(newLine1, lastLine1) != 0) {
         lcd.setCursor(0, 1);
         lcd.print(newLine1);
-        lastLine1 = newLine1;
+        memcpy(lastLine1, newLine1, 17);
     }
 }
